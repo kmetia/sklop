@@ -40,12 +40,27 @@ Errors raised by the language are `:kmet.sklop/*`.
 
 ## Install
 
-Consume it from this repository as a path dependency, next to the kernel:
-
 ```clojure
-{:deps {kmet/srce  {:local/root "/path/to/srce"}
-        kmet/host  {:local/root "/path/to/kmet-agent/modules/host"}
-        kmet/sklop {:local/root "/path/to/kmet-agent/modules/sklop"}}}
+{:deps {kmet/srce  {:git/url "https://github.com/kmetia/srce.git"
+                    :git/sha "<full-commit-sha>"}
+        kmet/host  {:git/url "https://github.com/kmetia/host.git"
+                    :git/sha "<full-commit-sha>"}
+        kmet/sklop {:git/url "https://github.com/kmetia/sklop.git"
+                    :git/sha "<full-commit-sha>"}}}
 ```
 
-Require one namespace: `kmet.sklop.core`.
+Require one namespace: `kmet.sklop.core`. The `:test` alias uses the sibling
+`../srce` and `../host` checkouts.
+
+## Tests
+
+    bb test
+    jolt test
+
+The JVM suite uses `clojure -M:test`.
+
+## License
+
+Copyright © 2026 — present Marko Kocic <marko@euptera.com>
+
+Licensed under the Eclipse Public License 2.0 ([EPL-2.0](LICENSE)).

@@ -6,10 +6,10 @@
   (:require [babashka.fs :as fs]
             [clojure.string :as str]
             [clojure.test :refer [deftest is]]
-            [kmet.tasks.source-reader :as sr]))
+            [kmet.sklop.test-reader :as sr]))
 
 (defn- sklop-files []
-  (->> (fs/glob "modules/sklop/src" "**/*.{clj,cljc}")
+  (->> (fs/glob "src" "**/*.{clj,cljc}")
        (map str)
        sort))
 

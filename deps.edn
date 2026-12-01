@@ -1,5 +1,11 @@
-{:paths ["src" "test"]
- ;; Rank 3: composition over the kernel. Its sources require the external
- ;; kmet.srce.core and kmet.host.concurrent; the application supplies the
- ;; source policy, the committed table and the boot/teardown around it.
- :deps {kmet/host {:local/root "../host"}}}
+{:paths ["src"]
+ ;; The composition language over srce. srce and host are pinned; the :test
+ ;; alias uses the sibling checkouts while developing.
+ :deps {kmet/srce {:git/url "https://github.com/kmetia/srce.git"
+                   :git/sha "b3e78d4a70385d71237a517421345cc01ba09c27"}
+        kmet/host {:git/url "https://github.com/kmetia/host.git"
+                   :git/sha "760dd3ad1ed29b6eaec6a9e42cce4fd635d43bf1"}}
+ :aliases
+ {:test {:extra-paths ["test"]
+         :override-deps {kmet/srce {:local/root "../srce"}
+                         kmet/host {:local/root "../host"}}}}}

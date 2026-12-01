@@ -4,7 +4,7 @@
  :deps {kmet/srce {:git/url "https://github.com/kmetia/srce.git"
                    :git/sha "b3e78d4a70385d71237a517421345cc01ba09c27"}
         kmet/host {:git/url "https://github.com/kmetia/host.git"
-                   :git/sha "760dd3ad1ed29b6eaec6a9e42cce4fd635d43bf1"}}
+                   :git/sha "4a2ac9b1ec8136d5cca26a1c4496e20a5000ccbe"}}
  :aliases
  {:test {:extra-paths ["test"]
          :override-deps {kmet/srce {:local/root "../srce"}

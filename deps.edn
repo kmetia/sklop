@@ -2,7 +2,7 @@
  ;; The composition language over srce. srce and host are pinned; the :test
  ;; alias uses the sibling checkouts while developing.
  :deps {kmet/srce {:git/url "https://github.com/kmetia/srce.git"
-                   :git/sha "b3e78d4a70385d71237a517421345cc01ba09c27"}
+                   :git/sha "eb1a43c276691a620bb6ddcc7646a5809215c966"}
         kmet/host {:git/url "https://github.com/kmetia/host.git"
                    :git/sha "60fe289c5a8323ad82bebd0581d713b4e56f0dcb"}}
  :aliases

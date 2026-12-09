@@ -4,6 +4,7 @@
    --dump-config rendering, and a mount with a caller-supplied source policy."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [kmet.host.concurrent :as concurrent]
             [kmet.sklop.core :as sklop]
             [kmet.srce.core :as srce]))
 
@@ -71,6 +72,11 @@
            (ids (sklop/compose [{:rows [read-row]}
                                 {:patch [{:id :tool/ls :plugin 'sklop.test/ls}]}]))))))
 
+(deftest an-insert-patch-strips-the-remove-flag
+  (is (= {:id :x :plugin :a}
+         (first (:rows (sklop/compose
+                        [{:patch [{:id :x :plugin :a :remove false}]}]))))))
+
 (deftest patch-replaces-a-source
   (let [row (first (:rows (sklop/compose
                            [{:rows [read-row]}
@@ -78,6 +84,22 @@
                                       :name :tool/read2}]}])))]
     (is (= 'sklop.test/read2 (:plugin row)))
     (is (= :tool/read2 (:name row)))))
+
+(deftest replacing-a-source-replaces-its-card
+  (let [card (fn [row]
+               (if (= :new (:plugin row))
+                 {:name :new}
+                 {:name :old :inject [:tools] :provide [:old]}))
+        described (mapv #(sklop/describe-layer % {:describe-source card})
+                        [{:rows [{:id :x :plugin :old :config {:keep true}}]}
+                         {:patch [{:id :x :plugin :new :config {:added true}}]}])
+        row (first (:rows (sklop/compose described)))]
+    (is (= :new (:plugin row)))
+    (is (= :new (:name row)))
+    (is (= {} (:inject row)) "the new card's inject replaces the old one")
+    (is (= [] (:provide row)) "an undeclared provide clears the old one")
+    (is (= {:keep true :added true} (:config row))
+        "a source patch still deep-merges config")))
 
 (deftest removing-an-already-removed-row-is-a-no-op
   (let [row {:id :tool/read :plugin 'sklop.test/read}
@@ -169,13 +191,46 @@
     (is (= :kmet.sklop/bad-patch
            (error-type #(sklop/compose
                          [{:patch [{:id :tool/read :remove true
-                                    :plugin 'x/y}]}]))))))
+                                    :plugin 'x/y}]}])))))
+  (testing "a patch that names a nil plugin or config"
+    (is (= :kmet.sklop/bad-patch
+           (error-type #(sklop/compose [{:patch [{:id :x :plugin nil}]}]))))
+    (is (= :kmet.sklop/bad-patch
+           (error-type #(sklop/compose
+                         [{:patch [{:id :x :plugin :y :config nil}]}])))))
+  (testing "a patch entry with a nil :id"
+    (is (= :kmet.sklop/bad-patch
+           (error-type #(sklop/compose [{:patch [{:id nil :plugin :y}]}]))))))
+
+(deftest remove-patches-take-only-an-id
+  (doseq [patch [{:id :x :remove true :after :y}
+                 {:id :x :remove true :before :y}
+                 {:id :x :remove true :name :foo}
+                 {:id :x :remove true :inject {}}
+                 {:id :x :remove true :provide [:x]}]]
+    (is (= :kmet.sklop/bad-patch
+           (error-type #(sklop/compose
+                         [{:rows [{:id :x :plugin :a}]
+                           :patch [patch]}])))
+        (pr-str patch))))
+
+(deftest anchors-need-a-plugin
+  (is (= :kmet.sklop/bad-patch
+         (error-type #(sklop/compose
+                       [{:patch [{:id :tool/ls :config {:x 1}
+                                  :after :tool/read}]}])))
+      "a config patch cannot carry an insertion anchor"))
 
 (deftest composition-errors-throw
   (testing "duplicate ids across stacked bundles"
     (is (= :kmet.sklop/duplicate-row
            (error-type #(sklop/compose [{:rows [read-row]}
                                         {:rows [read-row]}])))))
+  (testing "a duplicate is not hidden by a patch that removes one"
+    (is (= :kmet.sklop/duplicate-row
+           (error-type #(sklop/compose
+                         [{:rows [read-row read-row]}
+                          {:patch [{:id :tool/read :remove true}]}])))))
   (testing "a row without an id"
     (is (= :kmet.sklop/row-without-id
            (error-type #(sklop/compose [{:rows [{:plugin 'x/y}]}]))))))
@@ -191,7 +246,13 @@
          (error-type #(sklop/layers {:bundles {:bundle/a {:rows []}}
                                      :profiles {:p {:bundles [:bundle/a]}}}
                                     :p)))
-      "a bundle entry is [:bundle/name layer?], not a bare keyword"))
+      "a bundle entry is [:bundle/name layer?], not a bare keyword")
+  (is (= :kmet.sklop/bad-bundle-entry
+         (error-type #(sklop/layers {:bundles {:bundle/a {:rows []}}
+                                     :profiles {:p {:bundles [[:bundle/a
+                                                               {:rows [] :typo 1}]]}}}
+                                    :p)))
+      "a bundle's extra layer must be a layer map"))
 
 (deftest a-bundle-stack-can-patch-its-bundle
   (testing "the [:bundle/x extra] second element is a layer applied right after"
@@ -218,7 +279,12 @@
     (is (str/includes? text ":ext/grep-tool  :ext/grep-tool")
         "an :ext/… row prints its source and card like any other row")
     (is (not (str/includes? text "name=:tool/bash")) "the id is the name")
+    (is (not (str/includes? text "name=nil")) "an unnamed row prints no name=")
     (is (str/ends-with? text "\n"))))
+
+(deftest render-defaults-the-patch-count
+  (is (str/starts-with? (sklop/render :plain {:rows []})
+                        "profile :plain rows=0 patches=0\n")))
 
 ;; ── the engine without an application's source policy ──────────────────────
 
@@ -269,6 +335,115 @@
       (is (true? (srce/get ctx :beta)) "the second row provided into the root")
       (finally (srce/dispose-subtree! ctx)))))
 
+(deftest mount-does-not-await-an-unrelated-setup
+  (let [ctx (srce/root {:name :sklop-test})
+        slow (promise)
+        slow-plugin {:name :sklop/slow
+                     :apply (fn [_ _] {:srce/setup slow})}
+        fast-plugin {:name :sklop/fast :apply (fn [_ _] nil)}
+        awaited (atom [])]
+    (try
+      (sklop/mount-rows! ctx [{:id :slow :plugin :slow}]
+                         {:resolve-source (fn [_] slow-plugin) :timeout-ms 0})
+      (with-redefs [concurrent/await-all
+                    (fn [handles _] (swap! awaited into handles) [])]
+        (let [fibers (sklop/mount-rows!
+                      ctx [{:id :fast :plugin :fast}]
+                      {:resolve-source (fn [_] fast-plugin) :timeout-ms 1000})]
+          (is (= :active (:state (srce/fiber-info (first fibers)))))
+          (is (empty? @awaited)
+              "an earlier unresolved setup is not this mount's to await")))
+      (finally (srce/dispose-subtree! ctx)))))
+
+(deftest mount-awaits-a-row-setup
+  (let [ctx (srce/root {:name :sklop-test})
+        setup (promise)
+        plugin {:name :sklop/async
+                :apply (fn [_ _] {:srce/setup setup})}
+        original concurrent/await-all]
+    (try
+      (with-redefs [concurrent/await-all
+                    (fn [handles timeout-ms]
+                      (doseq [handle handles] (deliver handle :ok))
+                      (original handles timeout-ms))]
+        (let [fibers (sklop/mount-rows!
+                      ctx [{:id :async :plugin :async}]
+                      {:resolve-source (fn [_] plugin) :timeout-ms 1000})]
+          (is (= :active (:state (srce/fiber-info (first fibers)))))))
+      (finally (srce/dispose-subtree! ctx)))))
+
+(deftest mount-rows-rolls-back-on-a-throw
+  (let [ctx (srce/root {:name :sklop-test})
+        first-plugin {:name :sklop/first
+                      :provide [:first]
+                      :apply (fn [fctx _]
+                               (srce/provide! fctx :first true {:in (:parent fctx)})
+                               (srce/plugin! fctx {:name :sklop/child
+                                                   :apply (fn [_ _] nil)} nil)
+                               nil)}]
+    (try
+      (let [thrown (try
+                     (sklop/mount-rows!
+                      ctx [{:id :first :plugin :first}
+                           {:id :second :plugin :second}]
+                      {:resolve-source (fn [row]
+                                         (if (= :first (:plugin row))
+                                           first-plugin
+                                           (throw (ex-info "boom" {:type :test/boom}))))
+                       :timeout-ms 1000})
+                     nil
+                     (catch Exception e e))]
+        (is (= :test/boom (:type (ex-data thrown))))
+        (is (nil? (srce/get ctx :first))
+            "the provider from the first row is gone")
+        (is (empty? (srce/fibers ctx))
+            "the row and its child fiber are unwound"))
+      (finally (srce/dispose-subtree! ctx)))))
+
+(deftest mount-rows-rolls-back-a-fiber-registered-before-a-throw
+  (let [ctx (srce/root {:name :sklop-test})
+        real-plugin! srce/plugin!
+        calls (atom 0)]
+    (try
+      (with-redefs [srce/plugin!
+                    (fn [c source config]
+                      (let [fiber (real-plugin! c source config)]
+                        (when (= 2 (swap! calls inc))
+                          (throw (ex-info "after mount" {:type :test/after})))
+                        fiber))]
+        (let [thrown (try
+                       (sklop/mount-rows!
+                        ctx [{:id :a :plugin :a}
+                             {:id :b :plugin :b}]
+                        {:resolve-source (fn [row]
+                                           {:name (:plugin row)
+                                            :apply (fn [_ _] nil)})
+                         :timeout-ms 1000})
+                       nil
+                       (catch Exception e e))]
+          (is (= :test/after (:type (ex-data thrown))))
+          (is (empty? (srce/fibers ctx))
+              "the fiber registered before the throw is unwound")))
+      (finally (srce/dispose-subtree! ctx)))))
+
+(deftest a-stalled-setup-wait-does-not-respin
+  (let [ctx (srce/root {:name :sklop-test})
+        slow (promise)
+        plugin {:name :sklop/slow
+                :apply (fn [_ _] {:srce/setup slow})}
+        calls (atom 0)
+        clock (atom 0)]
+    (try
+      (with-redefs [concurrent/monotonic-ms (fn [] (swap! clock inc))
+                    concurrent/await-all (fn [_ _] (swap! calls inc) [])]
+        (let [fibers (sklop/mount-rows!
+                      ctx [{:id :slow :plugin :slow}]
+                      {:resolve-source (fn [_] plugin) :timeout-ms 100000})]
+          (is (= :starting (:state (srce/fiber-info (first fibers)))))
+          (is (<= @calls 2)
+              "the wait stops when settle makes no handle progress")))
+      (finally (srce/dispose-subtree! ctx)))))
+
 (deftest a-caller-supplied-policy-owns-the-card
   (let [card (sklop/describe {:plugin :alpha :config {:x 1}}
                              {:describe-source (fn [_]
@@ -276,9 +451,34 @@
                                                   :inject [:tools]})})]
     (is (= :sklop/alpha (:id card)))
     (is (= {:tools nil} (:inject card))
-        "the generic card normalizes the caller's inject declaration"))
+        "the generic card normalizes the caller's inject declaration")
+    (is (= [] (:provide card))
+        "an undeclared provide is an empty card list"))
   (is (= :row/alpha
          (:id (sklop/describe {:plugin :alpha}
                               {:describe-source (fn [_] {:name :sklop/alpha
                                                          :id :row/alpha})})))
-      "a policy's card id wins over its name when the row names none"))
+      "a policy's card id wins over its name when the row names none")
+  (is (= :kmet.sklop/bad-row
+         (error-type #(sklop/describe {:plugin :alpha :name "not-a-keyword"}
+                                      {:describe-source source-card})))
+      "a row's :name must still be a keyword"))
+
+(deftest describe-layer-validates-before-describing
+  (doseq [patch [{:id :x :plugin :x :remove true}
+                 {:id :x :plugin :x :nope 1}]]
+    (let [called? (atom false)
+          thrown (try
+                   (sklop/describe-layer
+                    {:patch [patch]}
+                    {:describe-source (fn [_]
+                                        (reset! called? true)
+                                        {:name :x})})
+                   nil
+                   (catch Exception e e))]
+      (is (= :kmet.sklop/bad-patch (:type (ex-data thrown))) (pr-str patch))
+      (is (false? @called?) "the source policy did not run for a bad patch"))))
+
+(deftest inactive-rows-needs-one-fiber-per-row
+  (is (= :kmet.sklop/bad-mount
+         (error-type #(sklop/inactive-rows [read-row] [])))))
